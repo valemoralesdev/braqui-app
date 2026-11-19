@@ -241,35 +241,47 @@ def _extraer_texto_eclipse(b: bytes) -> str:
 
 def _parsear_reference_points(txt: str) -> dict:
     res = {"recto":"","vejiga":"","sigma":"","ad":"","ai":"","bd":"","bi":"","i":"","ii":"","iii":""}
+    
     idx = txt.find("Reference Points")
     if idx == -1:
         idx = txt.find("Puntos de referencia")
-    if idx == -1: return res
-    bloque = txt[idx:idx+2500]
-    patron = re.compile(
-        r'^[ \t]+(\S+(?:[ \t]+\S+)?)[ \t]+'
-        r'[\d.-]+[ \t]*cm[ \t]+[\d.-]+[ \t]*cm[ \t]+[\d.-]+[ \t]*cm[ \t]+'
-        r'([\d.]+)[ \t]*cGy.*?'
-        r'(Rectum|Bladder|Sigmoid|Sigma|PTV[^\n]*|Fantoma[^\n]*|NS[^\n]*)?$',
-        re.MULTILINE)
-    for m in patron.finditer(bloque):
-        pid=m.group(1).strip().lower(); dosis=m.group(2); vol=(m.group(3) or "").lower()
-        if "rectum"  in vol:                          res["recto"]  = dosis
-        elif "bladder" in vol:                        res["vejiga"] = dosis
-        elif "sigmoid" in vol or "sigma" in vol:     res["sigma"]  = dosis
-        # Fallback: cuando la columna Volume ID no matchea, usar el nombre del punto
-        if not res["recto"]  and ("recto"  in pid or "rectum"  in pid): res["recto"]  = dosis
-        if not res["vejiga"] and ("vejiga" in pid or "bladder" in pid):  res["vejiga"] = dosis
-        if not res["sigma"]  and ("sigma"  in pid or "sigmoid" in pid):  res["sigma"]  = dosis
-        if   pid=="ad":                               res["ad"]=dosis
-        elif pid=="ai":                               res["ai"]=dosis
-        elif pid=="bd":                               res["bd"]=dosis
-        elif pid=="bi":                               res["bi"]=dosis
-        elif pid=="a" and not res["ai"]:              res["ai"]=dosis
-        elif pid=="b" and not res["bi"]:              res["bi"]=dosis
-        elif pid in ("punto i","i"):                  res["i"]=dosis
-        elif pid in ("punto ii","ii"):                res["ii"]=dosis
-        elif pid in ("punto iii","iii"):               res["iii"]=dosis
+    if idx == -1:
+        m_col = re.search(r'Point\s+ID\s+3D-coordinates', txt)
+        idx = m_col.start() if m_col else -1
+
+    if idx != -1:
+        fin_idx = txt.find("Reference Lines", idx)
+        if fin_idx == -1:
+            fin_idx = txt.find("Líneas de referencia", idx)
+        bloque = txt[idx:fin_idx] if fin_idx != -1 else txt[idx:idx+3000]
+
+        patron = re.compile(
+            r'^[ \t]+(\S+(?:[ \t]+\S+)?)[ \t]+'
+            r'[\d.-]+[ \t]*cm[ \t]+[\d.-]+[ \t]*cm[ \t]+[\d.-]+[ \t]*cm[ \t]+'
+            r'([\d.]+)[ \t]*cGy.*?'
+            r'(Rectum|Bladder|Sigmoid|Sigma|PTV[^\n]*|Fantoma[^\n]*|NS[^\n]*)?$',
+            re.MULTILINE)
+        
+        for m in patron.finditer(bloque):
+            pid = m.group(1).strip().lower()
+            dosis = m.group(2)
+            vol = (m.group(3) or "").lower()
+            if "rectum" in vol:                          res["recto"]  = dosis
+            elif "bladder" in vol:                       res["vejiga"] = dosis
+            elif "sigmoid" in vol or "sigma" in vol:     res["sigma"]  = dosis
+            # Fallback: cuando la columna Volume ID no matchea, usar el nombre del punto
+            if not res["recto"]  and ("recto"  in pid or "rectum"  in pid): res["recto"]  = dosis
+            if not res["vejiga"] and ("vejiga" in pid or "bladder" in pid): res["vejiga"] = dosis
+            if not res["sigma"]  and ("sigma"  in pid or "sigmoid" in pid): res["sigma"]  = dosis
+            if   pid == "ad":                            res["ad"] = dosis
+            elif pid == "ai":                            res["ai"] = dosis
+            elif pid == "bd":                            res["bd"] = dosis
+            elif pid == "bi":                            res["bi"] = dosis
+            elif pid == "a" and not res["ai"]:           res["ai"] = dosis
+            elif pid == "b" and not res["bi"]:           res["bi"] = dosis
+            elif pid in ("punto i", "i"):                res["i"] = dosis
+            elif pid in ("punto ii", "ii"):              res["ii"] = dosis
+            elif pid in ("punto iii", "iii"):            res["iii"] = dosis
 
     # Fallback: algunos informes reportan recto/vejiga como "Reference Lines"
     # (varios puntos a lo largo de una línea) en lugar de un único punto.
@@ -295,7 +307,11 @@ def _parsear_reference_lines(txt: str) -> dict:
         r'-?[\d.]+[ \t]*cm[ \t]+-?[\d.]+[ \t]*cm[ \t]+-?[\d.]+[ \t]*cm[ \t]+'
         r'[\d.]+[ \t]*cGy[ \t]+([\d.]+)[ \t]*cGy[ \t]+[\d.]+[ \t]*%'
     )
-    organos = list(re.finditer(r'^[ \t]*(Recto|Vejiga|Sigma|Sigmoide)\b', bloque, re.MULTILINE))
+    organos = list(re.finditer(
+        r'^[ \t]*(?:L[íi]nea\s+de\s+)?(Recto|Vejiga|Sigma|Sigmoide)\b',
+        bloque,
+        re.MULTILINE | re.IGNORECASE
+    ))
     for i, m in enumerate(organos):
         nombre = m.group(1).lower()
         inicio = m.start()
@@ -336,4 +352,3 @@ async def procesar_eclipse(archivo: UploadFile = File(...)):
         return {"status": "success", "datos": datos}
     except Exception as e:
         return {"status": "error", "error": str(e)}
-
