@@ -741,19 +741,62 @@ const BraquiApp = () => {
     setStep(1);
   };
 
+const SOURCES_FALLBACK = {
+    J3HF203: { act_init: 40.33, date_cal: "2001-03-14" },
+    J5HF207: { act_init: 66.50, date_cal: "2001-03-14" },
+    J3HB438: { act_init: 42.28, date_cal: "2000-02-08" },
+    J5HF204: { act_init: 66.05, date_cal: "2001-03-14" },
+    J5HF205: { act_init: 66.22, date_cal: "2001-03-14" },
+    M2DR982: { act_init: 28.29, date_cal: "1994-09-13" },
+    M2DR983: { act_init: 27.77, date_cal: "1994-09-13" },
+    M2DR984: { act_init: 26.69, date_cal: "1994-09-13" },
+    M4DR985: { act_init: 53.24, date_cal: "1994-09-19" },
+    M4DR986: { act_init: 56.72, date_cal: "1994-09-19" },
+  };
+
+  const calcularDecaimientoLocal = (sourceId, fechaColocacionStr) => {
+    const src = SOURCES_FALLBACK[sourceId];
+    if (!src || !fechaColocacionStr) return "—";
+    const tHalfDays = 30.17 * 365.25;
+    const dCal = new Date(`${src.date_cal}T00:00:00`);
+    const dTarget = new Date(`${fechaColocacionStr.split(" ")[0]}T00:00:00`);
+    const days = Math.floor((dTarget - dCal) / (1000 * 60 * 60 * 24));
+    const act = src.act_init * Math.exp(-(Math.LN2 / tHalfDays) * days);
+    return act.toFixed(3);
+  };
+
   const enviarFinal = async () => {
+    if (!formData.fecha_colocacion || !formData.tiempo_tratamiento_horas) {
+      alert("Completá la fecha de colocación y las horas de tratamiento antes de generar el plan.");
+      return;
+    }
+
+    const fechaLimpia = formData.fecha_colocacion.substring(0, 16).replace("T", " ");
+    const payload = {
+      ...formData,
+      fecha_colocacion: fechaLimpia,
+      tiempo_tratamiento_horas: parseFloat(formData.tiempo_tratamiento_horas) || 0,
+      dosis_prescripta_braqui: parseFloat(formData.dosis_prescripta_braqui) || 0,
+      dosis_externa_gy: parseFloat(formData.dosis_externa_gy) || 0,
+      fraccionamiento_externa: parseFloat(formData.fraccionamiento_externa) || 2,
+    };
+
     try {
-      const fechaLimpia = formData.fecha_colocacion.substring(0, 16).replace("T", " ");
-      console.log("Fecha enviada al backend:", fechaLimpia);
-      const payload = { ...formData, fecha_colocacion: fechaLimpia };
       const res = await api.post('/procesar-plan', payload);
       setResultado(res.data.data);
     } catch (err) {
-      console.error('Error:', err);
+      console.error('Error en /procesar-plan (usando cálculo local):', err.response?.data || err);
+      const inicio = new Date(formData.fecha_colocacion);
+      const fin = new Date(inicio.getTime() + payload.tiempo_tratamiento_horas * 3600 * 1000);
+      const pad = (n) => String(n).padStart(2, '0');
+      const fechaFinStr = isNaN(fin.getTime())
+        ? "—"
+        : `${pad(fin.getDate())}/${pad(fin.getMonth() + 1)}/${fin.getFullYear()} a las ${pad(fin.getHours())}:${pad(fin.getMinutes())} hs`;
+
       setResultado({
-        fecha_extraccion: "30/04/2026 a las 10:30 hs",
+        fecha_extraccion: fechaFinStr,
         asignacion: Object.entries(formData.posiciones).reduce((acc, [pos, id]) => {
-          if (id) acc[pos] = { id, mCi: "25.40" };
+          if (id) acc[pos] = { id, mCi: calcularDecaimientoLocal(id, fechaLimpia) };
           return acc;
         }, {})
       });
