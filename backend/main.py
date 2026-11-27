@@ -247,55 +247,51 @@ def _normalizar_texto(txt: str) -> str:
 def _parsear_reference_points(txt: str) -> dict:
     res = {"recto":"","vejiga":"","sigma":"","ad":"","ai":"","bd":"","bi":"","i":"","ii":"","iii":""}
     
-    # Acotar a la sección Reference Points (antes de Reference Lines)
-    m_ini = re.search(r'(?:Reference\s+Points|Puntos\s+de\s+referencia|Point\s+ID)', txt, re.IGNORECASE)
-    if m_ini:
-        idx = m_ini.start()
-        m_fin = re.search(r'(?:Reference\s+Lines|L[íi]neas\s+de\s+referencia)', txt[idx:], re.IGNORECASE)
-        bloque = txt[idx : idx + m_fin.start()] if m_fin else txt[idx:]
-        bloque_norm = _normalizar_texto(bloque)
+    # Cortar todo el texto ANTES de Reference Lines (sin depender de que el título "Reference Points" esté junto)
+    m_fin = re.search(r'(?:Reference\s+Lines|L[íi]neas\s+de\s+referencia)', txt, re.IGNORECASE)
+    bloque = txt[:m_fin.start()] if m_fin else txt
+    bloque_norm = _normalizar_texto(bloque)
 
-        # Cortar por cada punto conocido para aislar su fila sin depender del formato de columnas
-        tokens = list(re.finditer(
-            r'\b(Ad|Ai|Bd|Bi|Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid|Punto\s+I{1,3}|I{1,3}|NS_Artifact|SUMA\s+ADP)\b',
-            bloque_norm,
-            re.IGNORECASE
-        ))
+    # Cortar por cada punto conocido para aislar su fila
+    tokens = list(re.finditer(
+        r'\b(Ad|Ai|Bd|Bi|Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid|Punto\s+I{1,3}|I{1,3}|NS_Artifact|SUMA\s+ADP)\b',
+        bloque_norm,
+        re.IGNORECASE
+    ))
 
-        for i, m in enumerate(tokens):
-            pid = re.sub(r'\s+', ' ', m.group(1).strip().lower())
-            if "artifact" in pid or "suma" in pid:
-                continue
+    for i, m in enumerate(tokens):
+        pid = re.sub(r'\s+', ' ', m.group(1).strip().lower())
+        if "artifact" in pid or "suma" in pid:
+            continue
 
-            inicio = m.end()
-            fin = tokens[i + 1].start() if i + 1 < len(tokens) else len(bloque_norm)
-            tramo = bloque_norm[inicio:fin]
+        inicio = m.end()
+        fin = tokens[i + 1].start() if i + 1 < len(tokens) else len(bloque_norm)
+        tramo = bloque_norm[inicio:fin]
 
-            # Exigir coordenadas (cm) y dosis (cGy) para asegurar que es fila de punto y no el Volume ID repetido
-            if "cm" not in tramo.lower():
-                continue
+        # Exigir coordenadas (cm) y dosis (cGy) para asegurar que es la fila del punto y no el Volume ID repetido
+        if "cm" not in tramo.lower():
+            continue
 
-            dosis_cgy = re.findall(r'(\d+(?:\.\d+)?)\s*cGy', tramo, re.IGNORECASE)
-            if not dosis_cgy:
-                continue
+        dosis_cgy = re.findall(r'(\d+(?:\.\d+)?)\s*cGy', tramo, re.IGNORECASE)
+        if not dosis_cgy:
+            continue
 
-            # La segunda dosis en cGy es Total Dose (si hay solo una, toma esa)
-            dosis_total = dosis_cgy[1] if len(dosis_cgy) >= 2 else dosis_cgy[0]
+        # La segunda dosis en cGy es Total Dose (si hay solo una, toma esa)
+        dosis_total = dosis_cgy[1] if len(dosis_cgy) >= 2 else dosis_cgy[0]
 
-            if pid == "ad":                           res["ad"] = dosis_total
-            elif pid == "ai":                         res["ai"] = dosis_total
-            elif pid == "bd":                         res["bd"] = dosis_total
-            elif pid == "bi":                         res["bi"] = dosis_total
-            elif "rect" in pid:                       res["recto"] = dosis_total
-            elif "vejiga" in pid or "bladder" in pid: res["vejiga"] = dosis_total
-            elif "sigm" in pid:                       res["sigma"] = dosis_total
-            elif pid in ("punto i", "i"):             res["i"] = dosis_total
-            elif pid in ("punto ii", "ii"):           res["ii"] = dosis_total
-            elif pid in ("punto iii", "iii"):         res["iii"] = dosis_total
+        if pid == "ad":                           res["ad"] = dosis_total
+        elif pid == "ai":                         res["ai"] = dosis_total
+        elif pid == "bd":                         res["bd"] = dosis_total
+        elif pid == "bi":                         res["bi"] = dosis_total
+        elif "rect" in pid:                       res["recto"] = dosis_total
+        elif "vejiga" in pid or "bladder" in pid: res["vejiga"] = dosis_total
+        elif "sigm" in pid:                       res["sigma"] = dosis_total
+        elif pid in ("punto i", "i"):             res["i"] = dosis_total
+        elif pid in ("punto ii", "ii"):           res["ii"] = dosis_total
+        elif pid in ("punto iii", "iii"):         res["iii"] = dosis_total
 
     # Respaldo independiente por órgano desde Reference Lines:
-    # Si recto, vejiga o sigma no estaban en Reference Points (o no había Reference Points),
-    # toma el máximo de dosis total de su línea correspondiente.
+    # Si recto, vejiga o sigma no estaban en Reference Points, toma el máximo de su línea correspondiente.
     if not res["recto"] or not res["vejiga"] or not res["sigma"]:
         lineas = _parsear_reference_lines(txt)
         for organo in ("recto", "vejiga", "sigma"):
