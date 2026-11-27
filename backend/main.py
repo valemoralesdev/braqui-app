@@ -237,17 +237,18 @@ from pypdf import PdfReader
 
 def _extraer_texto_eclipse(b: bytes) -> str:
     reader = PdfReader(io.BytesIO(b))
-    return "\n".join(p.extract_text(extraction_mode="layout") or "" for p in reader.pages)
+    # Extracción estándar (sin layout) para que las columnas izquierda/derecha de pág. 3 no se mezclen
+    return "\n".join(p.extract_text() or "" for p in reader.pages)
 
 def _parsear_reference_points(txt: str) -> dict:
     res = {"recto":"","vejiga":"","sigma":"","ad":"","ai":"","bd":"","bi":"","i":"","ii":"","iii":""}
     
-    # Buscar el inicio de la tabla de puntos aunque el título o cabecera se partan en líneas
+    # Buscar inicio de Reference Points hasta Reference Lines
     idx = txt.find("Reference Points")
     if idx == -1:
         idx = txt.find("Puntos de referencia")
     if idx == -1:
-        m_col = re.search(r'Point\b[^\n]*3D-coordinates', txt)
+        m_col = re.search(r'Point\s+ID', txt)
         idx = m_col.start() if m_col else -1
 
     if idx != -1:
@@ -256,48 +257,33 @@ def _parsear_reference_points(txt: str) -> dict:
             fin_idx = txt.find("Líneas de referencia", idx)
         bloque = txt[idx:fin_idx] if fin_idx != -1 else txt[idx:idx+3500]
 
-        # Ignorar explícitamente filas de artefactos o puntos de suma
-        lineas_limpias = [
-            l for l in bloque.splitlines()
-            if "ns_artifact" not in l.lower() and "suma adp" not in l.lower()
-        ]
-        bloque_limpio = "\n".join(lineas_limpias)
+        # Normalizar saltos de línea dentro de celdas (ej. "1.80\ncm" -> "1.80 cm")
+        bloque_norm = re.sub(r'\s+', ' ', bloque)
 
-        # Soporta 2 o 3 unidades "cm" en la misma línea (cuando X o Y parten "cm" al renglón de abajo)
-        # y captura Fraction Dose (grupo 2), Total Dose (grupo 3) y el resto de la línea (grupo 4)
-        patron = re.compile(
-            r'^[ \t]*(\S+(?:[ \t]+\S+)?)[ \t]+'
-            r'(?:-?[\d.]+(?:[ \t]*cm)?[ \t]+){2,3}'
-            r'([\d.]+)[ \t]*cGy[ \t]+'
-            r'([\d.]+)(?:[ \t]*cGy)?[ \t]*([^\n]*)$',
-            re.MULTILINE
+        # Buscar cada punto conocido seguido de sus 3 coordenadas en cm y las 2 dosis en cGy (Fraction y Total)
+        patron_punto = re.compile(
+            r'\b(Ad|Ai|Bd|Bi|Recto|Vejiga|Sigma|Sigmoide|Punto\s+I{1,3}|I{1,3})\b\s+'
+            r'-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+'
+            r'([\d.]+)\s*cGy\s+([\d.]+)\s*cGy',
+            re.IGNORECASE
         )
-        
-        for m in patron.finditer(bloque_limpio):
-            pid = m.group(1).strip().lower()
-            dosis = m.group(3)  # Total Dose
-            vol = (m.group(4) or "").strip().lower()
 
-            if "rectum" in vol:                          res["recto"]  = dosis
-            elif "bladder" in vol:                       res["vejiga"] = dosis
-            elif "sigmoid" in vol or "sigma" in vol:     res["sigma"]  = dosis
+        for m in patron_punto.finditer(bloque_norm):
+            pid = re.sub(r'\s+', ' ', m.group(1).strip().lower())
+            dosis_total = m.group(3)
 
-            # Fallback por nombre del punto
-            if not res["recto"]  and ("recto"  in pid or "rectum"  in pid): res["recto"]  = dosis
-            if not res["vejiga"] and ("vejiga" in pid or "bladder" in pid): res["vejiga"] = dosis
-            if not res["sigma"]  and ("sigma"  in pid or "sigmoid" in pid): res["sigma"]  = dosis
+            if pid == "ad":                          res["ad"] = dosis_total
+            elif pid == "ai":                        res["ai"] = dosis_total
+            elif pid == "bd":                        res["bd"] = dosis_total
+            elif pid == "bi":                        res["bi"] = dosis_total
+            elif "recto" in pid:                     res["recto"] = dosis_total
+            elif "vejiga" in pid:                    res["vejiga"] = dosis_total
+            elif "sigm" in pid:                      res["sigma"] = dosis_total
+            elif pid in ("punto i", "i"):            res["i"] = dosis_total
+            elif pid in ("punto ii", "ii"):          res["ii"] = dosis_total
+            elif pid in ("punto iii", "iii"):        res["iii"] = dosis_total
 
-            if   pid == "ad":                            res["ad"] = dosis
-            elif pid == "ai":                            res["ai"] = dosis
-            elif pid == "bd":                            res["bd"] = dosis
-            elif pid == "bi":                            res["bi"] = dosis
-            elif pid == "a" and not res["ai"]:           res["ai"] = dosis
-            elif pid == "b" and not res["bi"]:           res["bi"] = dosis
-            elif pid in ("punto i", "i"):                res["i"] = dosis
-            elif pid in ("punto ii", "ii"):              res["ii"] = dosis
-            elif pid in ("punto iii", "iii"):            res["iii"] = dosis
-
-    # Fallback: Reference Lines si faltó algún órgano de riesgo
+    # Fallback a Reference Lines si faltó recto, vejiga o sigma
     if not res["recto"] or not res["vejiga"] or not res["sigma"]:
         lineas = _parsear_reference_lines(txt)
         for k in ("recto", "vejiga", "sigma"):
@@ -306,7 +292,6 @@ def _parsear_reference_points(txt: str) -> dict:
     return res
 
 def _parsear_reference_lines(txt: str) -> dict:
-    """Parsea la sección 'Reference Lines' y devuelve la dosis máxima por línea (recto/vejiga/sigma)."""
     res = {"recto": "", "vejiga": "", "sigma": ""}
     idx = txt.find("Reference Lines")
     if idx == -1:
@@ -314,44 +299,59 @@ def _parsear_reference_lines(txt: str) -> dict:
     if idx == -1:
         return res
     bloque = txt[idx:idx+4000]
-    fila_patron = re.compile(
-        r'(?:-?[\d.]+(?:[ \t]*cm)?[ \t]+){3}'
-        r'[\d.]+(?:[ \t]*cGy)?[ \t]+([\d.]+)(?:[ \t]*cGy)?[ \t]+[\d.]+[ \t]*%'
-    )
     organos = list(re.finditer(
-        r'^[ \t]*(?:L[íi]nea\s+de\s+)?(Recto|Vejiga|Sigma|Sigmoide)\b',
+        r'(?:L[íi]nea\s+de\s+)?(Recto|Vejiga|Sigma|Sigmoide)\b',
         bloque,
-        re.MULTILINE | re.IGNORECASE
+        re.IGNORECASE
     ))
+    fila_patron = re.compile(
+        r'-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+'
+        r'[\d.]+\s*cGy\s+([\d.]+)\s*cGy\s+[\d.]+\s*%'
+    )
     for i, m in enumerate(organos):
         nombre = m.group(1).lower()
         inicio = m.start()
         fin = organos[i+1].start() if i+1 < len(organos) else len(bloque)
-        sub = bloque[inicio:fin]
-        dosis = [float(d.group(1)) for d in fila_patron.finditer(sub)]
+        sub_norm = re.sub(r'\s+', ' ', bloque[inicio:fin])
+        dosis = [float(d.group(1)) for d in fila_patron.finditer(sub_norm)]
         if not dosis:
             continue
         maximo = f"{max(dosis):.1f}"
-        if "recto" in nombre:                  res["recto"]  = maximo
-        elif "vejiga" in nombre:                res["vejiga"] = maximo
-        elif "sigm" in nombre:                  res["sigma"]  = maximo
+        if "recto" in nombre:     res["recto"]  = maximo
+        elif "vejiga" in nombre:  res["vejiga"] = maximo
+        elif "sigm" in nombre:    res["sigma"]  = maximo
     return res
 
 def _parsear_seed_collections(txt: str) -> dict:
-    """Devuelve {app_source_id: eclipse_treatment_mCi} matcheando por actividad de calibración."""
+    """Devuelve {app_source_id: eclipse_treatment_mCi} matcheando por ID de fuente o actividad de calibración."""
+    txt_norm = re.sub(r'\s+', ' ', txt)
     patron = re.compile(
-        r'(?:Seed Collection ID|ID conjunto de semillas):\s+(\S+).*?'
-        r'(?:Treatment Activity|Actividad del tratamiento):\s+([\d.]+)\s*mCi.*?'
-        r'(?:Calibration Activity|Actividad de calibración):\s+([\d.]+)\s*mCi',
-        re.DOTALL
+        r'(?:Seed Collection ID|ID conjunto de semillas):\s*(\S+).*?'
+        r'(?:Treatment Activity|Actividad del tratamiento):\s*([\d.]+)\s*mCi.*?'
+        r'(?:Calibration Activity|Actividad de calibración):\s*([\d.]+)\s*mCi',
+        re.IGNORECASE
     )
     result = {}
-    for m in patron.finditer(txt):
-        cal_act   = float(m.group(3))
+    for m in patron.finditer(txt_norm):
+        seed_id   = m.group(1).strip()
         treat_act = float(m.group(2))
-        matched   = min(SOURCES_DB.values(), key=lambda s: abs(s["act_init"] - cal_act))
-        if abs(matched["act_init"] - cal_act) <= 0.05:
-            result[matched["id"]] = treat_act
+        cal_act   = float(m.group(3))
+
+        # 1) Intentar match directo por ID de fuente (ej. M2DR982 o CDCSM2DR982)
+        matched_id = None
+        for sid in SOURCES_DB.keys():
+            if sid.lower() in seed_id.lower() or seed_id.lower() in sid.lower():
+                matched_id = sid
+                break
+
+        # 2) Fallback por actividad de calibración
+        if not matched_id:
+            matched = min(SOURCES_DB.values(), key=lambda s: abs(s["act_init"] - cal_act))
+            if abs(matched["act_init"] - cal_act) <= 0.15:
+                matched_id = matched["id"]
+
+        if matched_id:
+            result[matched_id] = treat_act
     return result
 
 @app.post("/procesar-eclipse")
