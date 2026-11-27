@@ -247,48 +247,36 @@ def _normalizar_texto(txt: str) -> str:
 def _parsear_reference_points(txt: str) -> dict:
     res = {"recto":"","vejiga":"","sigma":"","ad":"","ai":"","bd":"","bi":"","i":"","ii":"","iii":""}
     
-    # Cortar todo el texto ANTES de Reference Lines (sin depender de que el título "Reference Points" esté junto)
+    # Cortar todo antes de Reference Lines
     m_fin = re.search(r'(?:Reference\s+Lines|L[íi]neas\s+de\s+referencia)', txt, re.IGNORECASE)
     bloque = txt[:m_fin.start()] if m_fin else txt
     bloque_norm = _normalizar_texto(bloque)
 
-    # Cortar por cada punto conocido para aislar su fila
-    tokens = list(re.finditer(
-        r'\b(Ad|Ai|Bd|Bi|Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid|Punto\s+I{1,3}|I{1,3}|NS_Artifact|SUMA\s+ADP)\b',
-        bloque_norm,
+    # Sin \b a la izquierda porque pypdf pega el Volume ID anterior al Point ID (ej: "RectumSigma", "Sigmavejiga", "PTV UteroAi")
+    patron = re.compile(
+        r'(Punto\s+I{1,3}|Ad|Ai|Bd|Bi|Recto|Rectum|Vejiga|Bladder|Sigmoide|Sigmoid|Sigma|I{1,3})\s*'
+        r'-?\d+(?:\.\d+)?\s*cm\s+'
+        r'-?\d+(?:\.\d+)?\s*cm\s+'
+        r'-?\d+(?:\.\d+)?\s*cm\s+'
+        r'(\d+(?:\.\d+)?)\s*cGy\s+'
+        r'(\d+(?:\.\d+)?)\s*cGy',
         re.IGNORECASE
-    ))
+    )
 
-    for i, m in enumerate(tokens):
+    for m in patron.finditer(bloque_norm):
         pid = re.sub(r'\s+', ' ', m.group(1).strip().lower())
-        if "artifact" in pid or "suma" in pid:
-            continue
+        dosis_total = m.group(3)
 
-        inicio = m.end()
-        fin = tokens[i + 1].start() if i + 1 < len(tokens) else len(bloque_norm)
-        tramo = bloque_norm[inicio:fin]
-
-        # Exigir coordenadas (cm) y dosis (cGy) para asegurar que es la fila del punto y no el Volume ID repetido
-        if "cm" not in tramo.lower():
-            continue
-
-        dosis_cgy = re.findall(r'(\d+(?:\.\d+)?)\s*cGy', tramo, re.IGNORECASE)
-        if not dosis_cgy:
-            continue
-
-        # La segunda dosis en cGy es Total Dose (si hay solo una, toma esa)
-        dosis_total = dosis_cgy[1] if len(dosis_cgy) >= 2 else dosis_cgy[0]
-
-        if pid == "ad":                           res["ad"] = dosis_total
-        elif pid == "ai":                         res["ai"] = dosis_total
-        elif pid == "bd":                         res["bd"] = dosis_total
-        elif pid == "bi":                         res["bi"] = dosis_total
-        elif "rect" in pid:                       res["recto"] = dosis_total
-        elif "vejiga" in pid or "bladder" in pid: res["vejiga"] = dosis_total
-        elif "sigm" in pid:                       res["sigma"] = dosis_total
-        elif pid in ("punto i", "i"):             res["i"] = dosis_total
-        elif pid in ("punto ii", "ii"):           res["ii"] = dosis_total
-        elif pid in ("punto iii", "iii"):         res["iii"] = dosis_total
+        if pid == "ad":                            res["ad"] = dosis_total
+        elif pid == "ai":                          res["ai"] = dosis_total
+        elif pid == "bd":                          res["bd"] = dosis_total
+        elif pid == "bi":                          res["bi"] = dosis_total
+        elif "rect" in pid:                        res["recto"] = dosis_total
+        elif "vejiga" in pid or "bladder" in pid:  res["vejiga"] = dosis_total
+        elif "sigm" in pid:                        res["sigma"] = dosis_total
+        elif pid in ("punto i", "i"):              res["i"] = dosis_total
+        elif pid in ("punto ii", "ii"):            res["ii"] = dosis_total
+        elif pid in ("punto iii", "iii"):          res["iii"] = dosis_total
 
     # Respaldo independiente por órgano desde Reference Lines:
     # Si recto, vejiga o sigma no estaban en Reference Points, toma el máximo de su línea correspondiente.
@@ -309,12 +297,11 @@ def _parsear_reference_lines(txt: str) -> dict:
 
     bloque_norm = _normalizar_texto(txt[m_ini.start():])
     organos = list(re.finditer(
-        r'(?:L[íi]nea\s+de\s+|Reference\s+Line\s+)?\b(Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid)\b',
+        r'(?:L[íi]nea\s+de\s+|Reference\s+Line\s+)?(Recto|Rectum|Vejiga|Bladder|Sigmoide|Sigmoid|Sigma)\b',
         bloque_norm,
         re.IGNORECASE
     ))
 
-    # Cada fila de una Reference Line tiene: 3 coords en cm + Dosis Fracción cGy + Dosis Total cGy + Rel. Dose %
     fila_patron = re.compile(
         r'-?\d+(?:\.\d+)?\s*cm\s+-?\d+(?:\.\d+)?\s*cm\s+-?\d+(?:\.\d+)?\s*cm\s+'
         r'(\d+(?:\.\d+)?)\s*cGy\s+(\d+(?:\.\d+)?)\s*cGy\s+\d+(?:\.\d+)?\s*%',
@@ -327,7 +314,6 @@ def _parsear_reference_lines(txt: str) -> dict:
         fin = organos[i + 1].start() if i + 1 < len(organos) else len(bloque_norm)
         sub = bloque_norm[inicio:fin]
 
-        # group(2) es Total Dose
         dosis = [float(d.group(2)) for d in fila_patron.finditer(sub)]
         if not dosis:
             continue
@@ -343,10 +329,8 @@ def _parsear_reference_lines(txt: str) -> dict:
     return res
 
 def _parsear_seed_collections(txt: str) -> dict:
-    """Devuelve {app_source_id: eclipse_treatment_mCi} aislando cada bloque de Seed Collection."""
     txt_norm = _normalizar_texto(txt)
     result = {}
-
     bloques = re.split(r'(?:Seed\s+Collection\s+ID|ID\s+conjunto\s+de\s+semillas)\s*:\s*', txt_norm, flags=re.IGNORECASE)
 
     for bloque in bloques[1:]:
