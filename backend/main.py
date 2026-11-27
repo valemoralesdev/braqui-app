@@ -257,31 +257,43 @@ def _parsear_reference_points(txt: str) -> dict:
             fin_idx = txt.find("Líneas de referencia", idx)
         bloque = txt[idx:fin_idx] if fin_idx != -1 else txt[idx:idx+3500]
 
-        # Normalizar saltos de línea dentro de celdas (ej. "1.80\ncm" -> "1.80 cm")
+        # Normalizar espacios y saltos de línea
         bloque_norm = re.sub(r'\s+', ' ', bloque)
 
-        # Buscar cada punto conocido seguido de sus 3 coordenadas en cm y las 2 dosis en cGy (Fraction y Total)
-        patron_punto = re.compile(
-            r'\b(Ad|Ai|Bd|Bi|Recto|Vejiga|Sigma|Sigmoide|Punto\s+I{1,3}|I{1,3})\b\s+'
-            r'-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+'
-            r'([\d.]+)\s*cGy\s+([\d.]+)\s*cGy',
+        # Cortar por cada punto conocido dentro del bloque para aislar su fila
+        puntos_iter = list(re.finditer(
+            r'\b(Ad|Ai|Bd|Bi|Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid|Punto\s+I{1,3}|I{1,3}|NS_Artifact|SUMA\s+ADP)\b',
+            bloque_norm,
             re.IGNORECASE
-        )
+        ))
 
-        for m in patron_punto.finditer(bloque_norm):
+        for idx_p, m in enumerate(puntos_iter):
             pid = re.sub(r'\s+', ' ', m.group(1).strip().lower())
-            dosis_total = m.group(3)
+            if "artifact" in pid or "suma" in pid:
+                continue
 
-            if pid == "ad":                          res["ad"] = dosis_total
-            elif pid == "ai":                        res["ai"] = dosis_total
-            elif pid == "bd":                        res["bd"] = dosis_total
-            elif pid == "bi":                        res["bi"] = dosis_total
-            elif "recto" in pid:                     res["recto"] = dosis_total
-            elif "vejiga" in pid:                    res["vejiga"] = dosis_total
-            elif "sigm" in pid:                      res["sigma"] = dosis_total
-            elif pid in ("punto i", "i"):            res["i"] = dosis_total
-            elif pid in ("punto ii", "ii"):          res["ii"] = dosis_total
-            elif pid in ("punto iii", "iii"):        res["iii"] = dosis_total
+            inicio = m.end()
+            fin = puntos_iter[idx_p + 1].start() if idx_p + 1 < len(puntos_iter) else len(bloque_norm)
+            fragmento = bloque_norm[inicio:fin]
+
+            # Buscar las dosis en cGy dentro del fragmento de ese punto (Fraction Dose y Total Dose)
+            dosis_encontradas = re.findall(r'([\d.]+)\s*cGy', fragmento, re.IGNORECASE)
+            if not dosis_encontradas:
+                continue
+
+            # La segunda aparición es Total Dose (si hay solo una, toma esa)
+            dosis_total = dosis_encontradas[1] if len(dosis_encontradas) >= 2 else dosis_encontradas[0]
+
+            if pid == "ad":                           res["ad"] = dosis_total
+            elif pid == "ai":                         res["ai"] = dosis_total
+            elif pid == "bd":                         res["bd"] = dosis_total
+            elif pid == "bi":                         res["bi"] = dosis_total
+            elif "rect" in pid:                       res["recto"] = dosis_total
+            elif "vejiga" in pid or "bladder" in pid: res["vejiga"] = dosis_total
+            elif "sigm" in pid:                       res["sigma"] = dosis_total
+            elif pid in ("punto i", "i"):             res["i"] = dosis_total
+            elif pid in ("punto ii", "ii"):           res["ii"] = dosis_total
+            elif pid in ("punto iii", "iii"):         res["iii"] = dosis_total
 
     # Fallback a Reference Lines si faltó recto, vejiga o sigma
     if not res["recto"] or not res["vejiga"] or not res["sigma"]:
@@ -292,6 +304,7 @@ def _parsear_reference_points(txt: str) -> dict:
     return res
 
 def _parsear_reference_lines(txt: str) -> dict:
+    """Parsea la sección 'Reference Lines' y devuelve la dosis máxima por línea (recto/vejiga/sigma)."""
     res = {"recto": "", "vejiga": "", "sigma": ""}
     idx = txt.find("Reference Lines")
     if idx == -1:
@@ -323,35 +336,45 @@ def _parsear_reference_lines(txt: str) -> dict:
     return res
 
 def _parsear_seed_collections(txt: str) -> dict:
-    """Devuelve {app_source_id: eclipse_treatment_mCi} matcheando por ID de fuente o actividad de calibración."""
+    """Devuelve {app_source_id: eclipse_treatment_mCi} aislando cada bloque de Seed Collection."""
     txt_norm = re.sub(r'\s+', ' ', txt)
-    patron = re.compile(
-        r'(?:Seed Collection ID|ID conjunto de semillas):\s*(\S+).*?'
-        r'(?:Treatment Activity|Actividad del tratamiento):\s*([\d.]+)\s*mCi.*?'
-        r'(?:Calibration Activity|Actividad de calibración):\s*([\d.]+)\s*mCi',
-        re.IGNORECASE
-    )
+    
+    # Dividir el texto exactamente en cada "Seed Collection ID:"
+    bloques = re.split(r'(?:Seed Collection ID|ID conjunto de semillas):\s*', txt_norm, flags=re.IGNORECASE)
+    
     result = {}
-    for m in patron.finditer(txt_norm):
-        seed_id   = m.group(1).strip()
-        treat_act = float(m.group(2))
-        cal_act   = float(m.group(3))
+    for bloque in bloques[1:]:
+        # Acotar el fragmento antes de que empiecen las tablas de Reference Points o el pie de página
+        corte = re.search(r'(?:Reference Points|Puntos de referencia|Patient:|Page:)', bloque, re.IGNORECASE)
+        sub = bloque[:corte.start()] if corte else bloque[:500]
 
-        # 1) Intentar match directo por ID de fuente (ej. M2DR982 o CDCSM2DR982)
+        m_id = re.match(r'^(\S+)', sub)
+        m_treat = re.search(r'(?:Treatment Activity|Actividad del tratamiento):\s*([\d.]+)\s*mCi', sub, re.IGNORECASE)
+        m_cal = re.search(r'(?:Calibration Activity|Actividad de calibración):\s*([\d.]+)\s*mCi', sub, re.IGNORECASE)
+
+        if not m_id or not m_treat:
+            continue
+
+        seed_id = m_id.group(1).strip()
+        treat_act = float(m_treat.group(1))
+        cal_act = float(m_cal.group(1)) if m_cal else None
+
+        # 1) Match directo por ID de fuente (soporta M4DR985, CDCSM4DR985, etc.)
         matched_id = None
         for sid in SOURCES_DB.keys():
             if sid.lower() in seed_id.lower() or seed_id.lower() in sid.lower():
                 matched_id = sid
                 break
 
-        # 2) Fallback por actividad de calibración
-        if not matched_id:
+        # 2) Fallback por actividad de calibración si el ID tuviera otro formato
+        if not matched_id and cal_act is not None:
             matched = min(SOURCES_DB.values(), key=lambda s: abs(s["act_init"] - cal_act))
             if abs(matched["act_init"] - cal_act) <= 0.15:
                 matched_id = matched["id"]
 
         if matched_id:
             result[matched_id] = treat_act
+
     return result
 
 @app.post("/procesar-eclipse")
