@@ -237,52 +237,50 @@ from pypdf import PdfReader
 
 def _extraer_texto_eclipse(b: bytes) -> str:
     reader = PdfReader(io.BytesIO(b))
-    # Extracción estándar (sin layout) para que las columnas izquierda/derecha de pág. 3 no se mezclen
     return "\n".join(p.extract_text() or "" for p in reader.pages)
+
+def _normalizar_texto(txt: str) -> str:
+    txt = txt.replace("\xa0", " ")
+    txt = re.sub(r'(\d),(\d)', r'\1.\2', txt)
+    return re.sub(r'\s+', ' ', txt).strip()
 
 def _parsear_reference_points(txt: str) -> dict:
     res = {"recto":"","vejiga":"","sigma":"","ad":"","ai":"","bd":"","bi":"","i":"","ii":"","iii":""}
     
-    # Buscar inicio de Reference Points hasta Reference Lines
-    idx = txt.find("Reference Points")
-    if idx == -1:
-        idx = txt.find("Puntos de referencia")
-    if idx == -1:
-        m_col = re.search(r'Point\s+ID', txt)
-        idx = m_col.start() if m_col else -1
+    # Acotar a la sección Reference Points (antes de Reference Lines)
+    m_ini = re.search(r'(?:Reference\s+Points|Puntos\s+de\s+referencia|Point\s+ID)', txt, re.IGNORECASE)
+    if m_ini:
+        idx = m_ini.start()
+        m_fin = re.search(r'(?:Reference\s+Lines|L[íi]neas\s+de\s+referencia)', txt[idx:], re.IGNORECASE)
+        bloque = txt[idx : idx + m_fin.start()] if m_fin else txt[idx:]
+        bloque_norm = _normalizar_texto(bloque)
 
-    if idx != -1:
-        fin_idx = txt.find("Reference Lines", idx)
-        if fin_idx == -1:
-            fin_idx = txt.find("Líneas de referencia", idx)
-        bloque = txt[idx:fin_idx] if fin_idx != -1 else txt[idx:idx+3500]
-
-        # Normalizar espacios y saltos de línea
-        bloque_norm = re.sub(r'\s+', ' ', bloque)
-
-        # Cortar por cada punto conocido dentro del bloque para aislar su fila
-        puntos_iter = list(re.finditer(
+        # Cortar por cada punto conocido para aislar su fila sin depender del formato de columnas
+        tokens = list(re.finditer(
             r'\b(Ad|Ai|Bd|Bi|Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid|Punto\s+I{1,3}|I{1,3}|NS_Artifact|SUMA\s+ADP)\b',
             bloque_norm,
             re.IGNORECASE
         ))
 
-        for idx_p, m in enumerate(puntos_iter):
+        for i, m in enumerate(tokens):
             pid = re.sub(r'\s+', ' ', m.group(1).strip().lower())
             if "artifact" in pid or "suma" in pid:
                 continue
 
             inicio = m.end()
-            fin = puntos_iter[idx_p + 1].start() if idx_p + 1 < len(puntos_iter) else len(bloque_norm)
-            fragmento = bloque_norm[inicio:fin]
+            fin = tokens[i + 1].start() if i + 1 < len(tokens) else len(bloque_norm)
+            tramo = bloque_norm[inicio:fin]
 
-            # Buscar las dosis en cGy dentro del fragmento de ese punto (Fraction Dose y Total Dose)
-            dosis_encontradas = re.findall(r'([\d.]+)\s*cGy', fragmento, re.IGNORECASE)
-            if not dosis_encontradas:
+            # Exigir coordenadas (cm) y dosis (cGy) para asegurar que es fila de punto y no el Volume ID repetido
+            if "cm" not in tramo.lower():
                 continue
 
-            # La segunda aparición es Total Dose (si hay solo una, toma esa)
-            dosis_total = dosis_encontradas[1] if len(dosis_encontradas) >= 2 else dosis_encontradas[0]
+            dosis_cgy = re.findall(r'(\d+(?:\.\d+)?)\s*cGy', tramo, re.IGNORECASE)
+            if not dosis_cgy:
+                continue
+
+            # La segunda dosis en cGy es Total Dose (si hay solo una, toma esa)
+            dosis_total = dosis_cgy[1] if len(dosis_cgy) >= 2 else dosis_cgy[0]
 
             if pid == "ad":                           res["ad"] = dosis_total
             elif pid == "ai":                         res["ai"] = dosis_total
@@ -295,81 +293,88 @@ def _parsear_reference_points(txt: str) -> dict:
             elif pid in ("punto ii", "ii"):           res["ii"] = dosis_total
             elif pid in ("punto iii", "iii"):         res["iii"] = dosis_total
 
-    # Fallback a Reference Lines si faltó recto, vejiga o sigma
+    # Respaldo independiente por órgano desde Reference Lines:
+    # Si recto, vejiga o sigma no estaban en Reference Points (o no había Reference Points),
+    # toma el máximo de dosis total de su línea correspondiente.
     if not res["recto"] or not res["vejiga"] or not res["sigma"]:
         lineas = _parsear_reference_lines(txt)
-        for k in ("recto", "vejiga", "sigma"):
-            if not res[k] and lineas.get(k):
-                res[k] = lineas[k]
+        for organo in ("recto", "vejiga", "sigma"):
+            if not res[organo] and lineas.get(organo):
+                res[organo] = lineas[organo]
+
     return res
 
 def _parsear_reference_lines(txt: str) -> dict:
-    """Parsea la sección 'Reference Lines' y devuelve la dosis máxima por línea (recto/vejiga/sigma)."""
+    """Extrae la dosis total máxima a lo largo de cada Reference Line (Recto, Vejiga, Sigma)."""
     res = {"recto": "", "vejiga": "", "sigma": ""}
-    idx = txt.find("Reference Lines")
-    if idx == -1:
-        idx = txt.find("Líneas de referencia")
-    if idx == -1:
+    m_ini = re.search(r'(?:Reference\s+Lines|L[íi]neas\s+de\s+referencia)', txt, re.IGNORECASE)
+    if not m_ini:
         return res
-    bloque = txt[idx:idx+4000]
+
+    bloque_norm = _normalizar_texto(txt[m_ini.start():])
     organos = list(re.finditer(
-        r'(?:L[íi]nea\s+de\s+)?(Recto|Vejiga|Sigma|Sigmoide)\b',
-        bloque,
+        r'(?:L[íi]nea\s+de\s+|Reference\s+Line\s+)?\b(Recto|Rectum|Vejiga|Bladder|Sigma|Sigmoide|Sigmoid)\b',
+        bloque_norm,
         re.IGNORECASE
     ))
+
+    # Cada fila de una Reference Line tiene: 3 coords en cm + Dosis Fracción cGy + Dosis Total cGy + Rel. Dose %
     fila_patron = re.compile(
-        r'-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+-?[\d.]+\s*cm\s+'
-        r'[\d.]+\s*cGy\s+([\d.]+)\s*cGy\s+[\d.]+\s*%'
+        r'-?\d+(?:\.\d+)?\s*cm\s+-?\d+(?:\.\d+)?\s*cm\s+-?\d+(?:\.\d+)?\s*cm\s+'
+        r'(\d+(?:\.\d+)?)\s*cGy\s+(\d+(?:\.\d+)?)\s*cGy\s+\d+(?:\.\d+)?\s*%',
+        re.IGNORECASE
     )
+
     for i, m in enumerate(organos):
         nombre = m.group(1).lower()
-        inicio = m.start()
-        fin = organos[i+1].start() if i+1 < len(organos) else len(bloque)
-        sub_norm = re.sub(r'\s+', ' ', bloque[inicio:fin])
-        dosis = [float(d.group(1)) for d in fila_patron.finditer(sub_norm)]
+        inicio = m.end()
+        fin = organos[i + 1].start() if i + 1 < len(organos) else len(bloque_norm)
+        sub = bloque_norm[inicio:fin]
+
+        # group(2) es Total Dose
+        dosis = [float(d.group(2)) for d in fila_patron.finditer(sub)]
         if not dosis:
             continue
+
         maximo = f"{max(dosis):.1f}"
-        if "recto" in nombre:     res["recto"]  = maximo
-        elif "vejiga" in nombre:  res["vejiga"] = maximo
-        elif "sigm" in nombre:    res["sigma"]  = maximo
+        if "rect" in nombre:
+            res["recto"] = maximo
+        elif "vejiga" in nombre or "bladder" in nombre:
+            res["vejiga"] = maximo
+        elif "sigm" in nombre:
+            res["sigma"] = maximo
+
     return res
 
 def _parsear_seed_collections(txt: str) -> dict:
     """Devuelve {app_source_id: eclipse_treatment_mCi} aislando cada bloque de Seed Collection."""
-    txt_norm = re.sub(r'\s+', ' ', txt)
-    
-    # Dividir el texto exactamente en cada "Seed Collection ID:"
-    bloques = re.split(r'(?:Seed Collection ID|ID conjunto de semillas):\s*', txt_norm, flags=re.IGNORECASE)
-    
+    txt_norm = _normalizar_texto(txt)
     result = {}
+
+    bloques = re.split(r'(?:Seed\s+Collection\s+ID|ID\s+conjunto\s+de\s+semillas)\s*:\s*', txt_norm, flags=re.IGNORECASE)
+
     for bloque in bloques[1:]:
-        # Acotar el fragmento antes de que empiecen las tablas de Reference Points o el pie de página
-        corte = re.search(r'(?:Reference Points|Puntos de referencia|Patient:|Page:)', bloque, re.IGNORECASE)
-        sub = bloque[:corte.start()] if corte else bloque[:500]
+        corte = re.search(r'(?:Reference\s+Points|Puntos\s+de\s+referencia|Patient\s*:|Page\s*:)', bloque, re.IGNORECASE)
+        sub = bloque[:corte.start()] if corte else bloque[:600]
 
-        m_id = re.match(r'^(\S+)', sub)
-        m_treat = re.search(r'(?:Treatment Activity|Actividad del tratamiento):\s*([\d.]+)\s*mCi', sub, re.IGNORECASE)
-        m_cal = re.search(r'(?:Calibration Activity|Actividad de calibración):\s*([\d.]+)\s*mCi', sub, re.IGNORECASE)
+        m_treat = re.search(r'(?:Treatment\s+Activity|Actividad\s+del\s+tratamiento)\s*:\s*(\d+(?:\.\d+)?)\s*mCi', sub, re.IGNORECASE)
+        m_cal = re.search(r'(?:Calibration\s+Activity|Actividad\s+de\s+calibraci[óo]n)\s*:\s*(\d+(?:\.\d+)?)\s*mCi', sub, re.IGNORECASE)
 
-        if not m_id or not m_treat:
+        if not m_treat:
             continue
 
-        seed_id = m_id.group(1).strip()
         treat_act = float(m_treat.group(1))
         cal_act = float(m_cal.group(1)) if m_cal else None
 
-        # 1) Match directo por ID de fuente (soporta M4DR985, CDCSM4DR985, etc.)
         matched_id = None
         for sid in SOURCES_DB.keys():
-            if sid.lower() in seed_id.lower() or seed_id.lower() in sid.lower():
+            if re.search(re.escape(sid), sub, re.IGNORECASE):
                 matched_id = sid
                 break
 
-        # 2) Fallback por actividad de calibración si el ID tuviera otro formato
-        if not matched_id and cal_act is not None:
+        if not matched_id and cal_act is not None and SOURCES_DB:
             matched = min(SOURCES_DB.values(), key=lambda s: abs(s["act_init"] - cal_act))
-            if abs(matched["act_init"] - cal_act) <= 0.15:
+            if abs(matched["act_init"] - cal_act) <= 0.25:
                 matched_id = matched["id"]
 
         if matched_id:
