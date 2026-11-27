@@ -242,37 +242,51 @@ def _extraer_texto_eclipse(b: bytes) -> str:
 def _parsear_reference_points(txt: str) -> dict:
     res = {"recto":"","vejiga":"","sigma":"","ad":"","ai":"","bd":"","bi":"","i":"","ii":"","iii":""}
     
+    # Buscar el inicio de la tabla de puntos aunque el título o cabecera se partan en líneas
     idx = txt.find("Reference Points")
     if idx == -1:
         idx = txt.find("Puntos de referencia")
     if idx == -1:
-        m_col = re.search(r'Point\s+ID\s+3D-coordinates', txt)
+        m_col = re.search(r'Point\b[^\n]*3D-coordinates', txt)
         idx = m_col.start() if m_col else -1
 
     if idx != -1:
         fin_idx = txt.find("Reference Lines", idx)
         if fin_idx == -1:
             fin_idx = txt.find("Líneas de referencia", idx)
-        bloque = txt[idx:fin_idx] if fin_idx != -1 else txt[idx:idx+3000]
+        bloque = txt[idx:fin_idx] if fin_idx != -1 else txt[idx:idx+3500]
 
+        # Ignorar explícitamente filas de artefactos o puntos de suma
+        lineas_limpias = [
+            l for l in bloque.splitlines()
+            if "ns_artifact" not in l.lower() and "suma adp" not in l.lower()
+        ]
+        bloque_limpio = "\n".join(lineas_limpias)
+
+        # Soporta 2 o 3 unidades "cm" en la misma línea (cuando X o Y parten "cm" al renglón de abajo)
+        # y captura Fraction Dose (grupo 2), Total Dose (grupo 3) y el resto de la línea (grupo 4)
         patron = re.compile(
-            r'^[ \t]+(\S+(?:[ \t]+\S+)?)[ \t]+'
-            r'[\d.-]+[ \t]*cm[ \t]+[\d.-]+[ \t]*cm[ \t]+[\d.-]+[ \t]*cm[ \t]+'
-            r'([\d.]+)[ \t]*cGy.*?'
-            r'(Rectum|Bladder|Sigmoid|Sigma|PTV[^\n]*|Fantoma[^\n]*|NS[^\n]*)?$',
-            re.MULTILINE)
+            r'^[ \t]*(\S+(?:[ \t]+\S+)?)[ \t]+'
+            r'(?:-?[\d.]+(?:[ \t]*cm)?[ \t]+){2,3}'
+            r'([\d.]+)[ \t]*cGy[ \t]+'
+            r'([\d.]+)(?:[ \t]*cGy)?[ \t]*([^\n]*)$',
+            re.MULTILINE
+        )
         
-        for m in patron.finditer(bloque):
+        for m in patron.finditer(bloque_limpio):
             pid = m.group(1).strip().lower()
-            dosis = m.group(2)
-            vol = (m.group(3) or "").lower()
+            dosis = m.group(3)  # Total Dose
+            vol = (m.group(4) or "").strip().lower()
+
             if "rectum" in vol:                          res["recto"]  = dosis
             elif "bladder" in vol:                       res["vejiga"] = dosis
             elif "sigmoid" in vol or "sigma" in vol:     res["sigma"]  = dosis
-            # Fallback: cuando la columna Volume ID no matchea, usar el nombre del punto
+
+            # Fallback por nombre del punto
             if not res["recto"]  and ("recto"  in pid or "rectum"  in pid): res["recto"]  = dosis
             if not res["vejiga"] and ("vejiga" in pid or "bladder" in pid): res["vejiga"] = dosis
             if not res["sigma"]  and ("sigma"  in pid or "sigmoid" in pid): res["sigma"]  = dosis
+
             if   pid == "ad":                            res["ad"] = dosis
             elif pid == "ai":                            res["ai"] = dosis
             elif pid == "bd":                            res["bd"] = dosis
@@ -283,10 +297,7 @@ def _parsear_reference_points(txt: str) -> dict:
             elif pid in ("punto ii", "ii"):              res["ii"] = dosis
             elif pid in ("punto iii", "iii"):            res["iii"] = dosis
 
-    # Fallback: algunos informes reportan recto/vejiga como "Reference Lines"
-    # (varios puntos a lo largo de una línea) en lugar de un único punto.
-    # En ese caso se toma el valor máximo de dosis total a lo largo de la línea,
-    # por ser el más representativo del riesgo de toxicidad (criterio GEC-ESTRO/ICRU 89).
+    # Fallback: Reference Lines si faltó algún órgano de riesgo
     if not res["recto"] or not res["vejiga"] or not res["sigma"]:
         lineas = _parsear_reference_lines(txt)
         for k in ("recto", "vejiga", "sigma"):
@@ -304,8 +315,8 @@ def _parsear_reference_lines(txt: str) -> dict:
         return res
     bloque = txt[idx:idx+4000]
     fila_patron = re.compile(
-        r'-?[\d.]+[ \t]*cm[ \t]+-?[\d.]+[ \t]*cm[ \t]+-?[\d.]+[ \t]*cm[ \t]+'
-        r'[\d.]+[ \t]*cGy[ \t]+([\d.]+)[ \t]*cGy[ \t]+[\d.]+[ \t]*%'
+        r'(?:-?[\d.]+(?:[ \t]*cm)?[ \t]+){3}'
+        r'[\d.]+(?:[ \t]*cGy)?[ \t]+([\d.]+)(?:[ \t]*cGy)?[ \t]+[\d.]+[ \t]*%'
     )
     organos = list(re.finditer(
         r'^[ \t]*(?:L[íi]nea\s+de\s+)?(Recto|Vejiga|Sigma|Sigmoide)\b',
